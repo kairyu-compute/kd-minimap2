@@ -1,11 +1,14 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
+#include <math.h>
 #include <errno.h>
 #include "bseq.h"
 #include "minimap.h"
 #include "mmpriv.h"
 #include "ketopt.h"
+#include "whippet_io.h"
 
 #ifdef __linux__
 #include <sys/resource.h>
@@ -87,6 +90,7 @@ static ko_longopt_t long_options[] = {
 	{ "pass1",          ko_required_argument, 362 },
 	{ "spsc-scale",     ko_required_argument, 363 },
 	{ "spsc0",          ko_required_argument, 364 },
+	{ "memory-budget",  ko_required_argument, 365 },
 	{ "dbg-seed-occ",   ko_no_argument,       501 },
 	{ "help",           ko_no_argument,       'h' },
 	{ "max-intron-len", ko_required_argument, 'G' },
@@ -116,6 +120,74 @@ static inline int64_t mm_parse_num(const char *str)
 	return mm_parse_num2(str, 0);
 }
 
+static int whippet_parse_mem_budget(const char *str, uint64_t *out_bytes)
+{
+	double val, mult = 1.0, total;
+	char *p = 0;
+	if (!str || !*str) return -1;
+	val = strtod(str, &p);
+	if (p == str || !(val > 0.0) || !isfinite(val)) return -1;
+	while (*p && isspace((unsigned char)*p)) ++p;
+	if (*p != '\0') {
+		char u = (char)toupper((unsigned char)*p);
+		if (u == 'B' && p[1] == '\0') {
+			mult = 1.0;
+			++p;
+		} else {
+			if (u == 'K') mult = 1024.0;
+			else if (u == 'M') mult = 1024.0 * 1024.0;
+			else if (u == 'G') mult = 1024.0 * 1024.0 * 1024.0;
+			else if (u == 'T') mult = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+			else return -1;
+			++p;
+			if (*p == 'i' || *p == 'I') ++p;
+			if (*p == 'b' || *p == 'B') ++p;
+		}
+		if (*p != '\0') return -1;
+	}
+	total = val * mult;
+	if (!isfinite(total) || total < 1.0 || total > 1.8e19) return -1;
+	*out_bytes = (uint64_t)(total + 0.5);
+	return 0;
+}
+
+static void whippet_apply_mem_budget(uint64_t budget_bytes, int n_threads,
+									 mm_idxopt_t *ipt, mm_mapopt_t *opt,
+									 int user_set_I, int user_set_K, int user_set_cap_kalloc)
+{
+	int has_cigar = !!(opt->flag & MM_F_CIGAR);
+	int eff_threads = n_threads > 1 ? n_threads : 1;
+	uint64_t idx_bases = (uint64_t)((double)budget_bytes * 0.45 / 4.0);
+	int64_t qry_bases = (int64_t)((double)budget_bytes * 0.25 / (has_cigar ? 10.0 : 8.0));
+	int64_t cap_ka = (int64_t)((double)budget_bytes * 0.20 / (double)eff_threads);
+	int64_t idx_mb;
+
+	if (idx_bases < 1000000ULL) idx_bases = 1000000ULL;
+	if (idx_bases > ipt->batch_size) idx_bases = ipt->batch_size;
+	if (!user_set_I) ipt->batch_size = idx_bases;
+
+	idx_mb = (int64_t)(ipt->batch_size / 2);
+	if (idx_mb < 1000000LL) idx_mb = 1000000LL;
+	if (idx_mb < ipt->mini_batch_size) ipt->mini_batch_size = idx_mb;
+
+	if (qry_bases < 1000000LL) qry_bases = 1000000LL;
+	if (qry_bases > opt->mini_batch_size) qry_bases = opt->mini_batch_size;
+	if (!user_set_K) opt->mini_batch_size = qry_bases;
+
+	if (cap_ka < 8388608LL) cap_ka = 8388608LL;
+	if (cap_ka > opt->cap_kalloc) cap_ka = opt->cap_kalloc;
+	if (!user_set_cap_kalloc) opt->cap_kalloc = cap_ka;
+
+	if (mm_verbose >= 2) {
+		fprintf(stderr,
+			"[M::whippetmap_budget] advisory budget=%.1f MiB (threads=%d): -I %llu%s, -K %lld%s, cap_kalloc=%lld%s\n",
+			(double)budget_bytes / (1024.0 * 1024.0), eff_threads,
+			(unsigned long long)ipt->batch_size, user_set_I ? " (user)" : "",
+			(long long)opt->mini_batch_size, user_set_K ? " (user)" : "",
+			(long long)opt->cap_kalloc, user_set_cap_kalloc ? " (user)" : "");
+	}
+}
+
 static inline void yes_or_no(mm_mapopt_t *opt, int64_t flag, int long_idx, const char *arg, int yes_to_set)
 {
 	if (yes_to_set) {
@@ -136,12 +208,18 @@ int main(int argc, char *argv[])
 	mm_mapopt_t opt;
 	mm_idxopt_t ipt;
 	int i, c, n_threads = 3, n_parts, old_best_n = -1;
+	int user_set_I = 0, user_set_K = 0, user_set_cap_kalloc = 0;
+	uint64_t mem_budget_bytes = 0;
+	const char *mem_budget_str = 0;
 	float spsc_scale = 0.7f;
 	char *fnw = 0, *rg = 0, *fn_bed_junc = 0, *fn_bed_jump = 0, *fn_bed_pass1 = 0, *fn_spsc = 0, *s, *alt_list = 0;
 	FILE *fp_help = stderr;
 	mm_idx_reader_t *idx_rdr;
 	mm_idx_t *mi;
 
+#ifdef WHIPPETMAP_BIN
+	mm_pg_name = "whippetmap";
+#endif
 	mm_verbose = 3;
 	liftrlimit();
 	mm_realtime0 = realtime();
@@ -193,8 +271,8 @@ int main(int argc, char *argv[])
 		else if (c == 'b') opt.transition = atoi(o.arg);
 		else if (c == 's') opt.min_dp_max = atoi(o.arg);
 		else if (c == 'C') opt.noncan = atoi(o.arg);
-		else if (c == 'I') ipt.batch_size = mm_parse_num(o.arg);
-		else if (c == 'K') opt.mini_batch_size = mm_parse_num(o.arg);
+		else if (c == 'I') ipt.batch_size = mm_parse_num(o.arg), user_set_I = 1;
+		else if (c == 'K') opt.mini_batch_size = mm_parse_num(o.arg), user_set_K = 1;
 		else if (c == 'e') opt.occ_dist = mm_parse_num(o.arg);
 		else if (c == 'R') rg = o.arg;
 		else if (c == 'h') fp_help = stdout;
@@ -250,7 +328,7 @@ int main(int argc, char *argv[])
 		else if (c == 345) opt.alt_drop = atof(o.arg); // --alt-drop
 		else if (c == 346) opt.mask_len = mm_parse_num(o.arg); // --mask-len
 		else if (c == 348) opt.flag |= MM_F_QSTRAND | MM_F_NO_INV; // --qstrand
-		else if (c == 349) opt.cap_kalloc = mm_parse_num(o.arg); // --cap-kalloc
+		else if (c == 349) opt.cap_kalloc = mm_parse_num(o.arg), user_set_cap_kalloc = 1; // --cap-kalloc
 		else if (c == 350) opt.q_occ_frac = atof(o.arg); // --q-occ-frac
 		else if (c == 352) mm_dbg_flag |= MM_DBG_PRINT_CHAIN; // --print-chains
 		else if (c == 353) opt.flag |= MM_F_NO_HASH_NAME; // --no-hash-name
@@ -264,6 +342,7 @@ int main(int argc, char *argv[])
 		else if (c == 501) mm_dbg_flag |= MM_DBG_SEED_FREQ; // --dbg-seed-occ
 		else if (c == 363) spsc_scale = atof(o.arg); // --spsc-scale
 		else if (c == 358 || c == 364) opt.junc_pen = atoi(o.arg); // --junc-pen or --spsc0
+		else if (c == 365) mem_budget_str = o.arg; // --memory-budget
 		else if (c == 330) {
 			fprintf(stderr, "[WARNING] \033[1;31m --lj-min-ratio has been deprecated.\033[0m\n");
 		} else if (c == 313) { // --sr
@@ -314,7 +393,11 @@ int main(int argc, char *argv[])
 			if (mm_verbose >= 2)
 				fprintf(stderr, "[WARNING]\033[1;31m option -S is deprecated and may be removed in future. Please use --cs=long instead.\033[0m\n");
 		} else if (c == 'V') {
+#ifdef WHIPPETMAP_BIN
+			printf("whippetmap %s (minimap2 %s)\n", WHIPPETMAP_VERSION, MM_VERSION);
+#else
 			puts(MM_VERSION);
+#endif
 			return 0;
 		} else if (c == 'r') {
 			opt.bw = (int)mm_parse_num2(o.arg, &s);
@@ -351,6 +434,13 @@ int main(int argc, char *argv[])
 	}
 	if (!fnw && !(opt.flag&MM_F_CIGAR))
 		ipt.flag |= MM_I_NO_SEQ;
+	if (mem_budget_str) {
+		if (whippet_parse_mem_budget(mem_budget_str, &mem_budget_bytes) < 0) {
+			fprintf(stderr, "[ERROR] invalid --memory-budget value '%s' (expected e.g. 256M, 4G, 8G, 16G)\n", mem_budget_str);
+			return 1;
+		}
+		whippet_apply_mem_budget(mem_budget_bytes, n_threads, &ipt, &opt, user_set_I, user_set_K, user_set_cap_kalloc);
+	}
 	if (mm_check_opt(&ipt, &opt) < 0)
 		return 1;
 	if (opt.best_n == 0) {
@@ -359,7 +449,11 @@ int main(int argc, char *argv[])
 	}
 
 	if (argc == o.ind || fp_help == stdout) {
+#ifdef WHIPPETMAP_BIN
+		fprintf(fp_help, "Usage: whippetmap [options] <target.fa>|<target.idx> [query.fa] [...]\n");
+#else
 		fprintf(fp_help, "Usage: minimap2 [options] <target.fa>|<target.idx> [query.fa] [...]\n");
+#endif
 		fprintf(fp_help, "Options:\n");
 		fprintf(fp_help, "  Indexing:\n");
 		fprintf(fp_help, "    -H           use homopolymer-compressed k-mer (preferrable for PacBio)\n");
@@ -403,6 +497,7 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    -y           copy FASTA/Q comments to output SAM\n");
 		fprintf(fp_help, "    -t INT       number of threads [%d]\n", n_threads);
 		fprintf(fp_help, "    -K NUM       minibatch size for mapping [500M]\n");
+		fprintf(fp_help, "    --memory-budget SIZE  advisory RAM budget (e.g. 256M, 8G, 16G) auto-tuning -I/-K []\n");
 //		fprintf(fp_help, "    -v INT       verbose level [%d]\n", mm_verbose);
 		fprintf(fp_help, "    --version    show version number\n");
 		fprintf(fp_help, "  Preset:\n");
@@ -422,6 +517,8 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "[ERROR] incorrect input: in the sr mode, please specify no more than two query files.\n");
 		return 1;
 	}
+	setvbuf(stdout, NULL, _IOFBF, 1 << 20);
+	whippet_io_set_config(n_threads, mem_budget_bytes);
 	idx_rdr = mm_idx_reader_open(argv[o.ind], &ipt, fnw);
 	if (idx_rdr == 0) {
 		fprintf(stderr, "[ERROR] failed to open file '%s': %s\n", argv[o.ind], strerror(errno));
@@ -443,13 +540,18 @@ int main(int argc, char *argv[])
 			return 1;
 		}
 		if ((opt.flag & MM_F_OUT_SAM) && idx_rdr->n_parts == 1) {
+#ifdef WHIPPETMAP_BIN
+			const char *pg_ver = WHIPPETMAP_VERSION;
+#else
+			const char *pg_ver = MM_VERSION;
+#endif
 			if (mm_idx_reader_eof(idx_rdr)) {
 				if (opt.split_prefix == 0)
-					ret = mm_write_sam_hdr(mi, rg, MM_VERSION, argc, argv);
+					ret = mm_write_sam_hdr(mi, rg, pg_ver, argc, argv);
 				else
-					ret = mm_write_sam_hdr(0, rg, MM_VERSION, argc, argv);
+					ret = mm_write_sam_hdr(0, rg, pg_ver, argc, argv);
 			} else {
-				ret = mm_write_sam_hdr(0, rg, MM_VERSION, argc, argv);
+				ret = mm_write_sam_hdr(0, rg, pg_ver, argc, argv);
 				if (opt.split_prefix == 0 && mm_verbose >= 2)
 					fprintf(stderr, "[WARNING]\033[1;31m For a multi-part index, no @SQ lines will be outputted. Please use --split-prefix.\033[0m\n");
 			}
@@ -516,7 +618,11 @@ int main(int argc, char *argv[])
 	}
 
 	if (mm_verbose >= 3) {
+#ifdef WHIPPETMAP_BIN
+		fprintf(stderr, "[M::%s] Version: whippetmap %s (minimap2 %s)\n", __func__, WHIPPETMAP_VERSION, MM_VERSION);
+#else
 		fprintf(stderr, "[M::%s] Version: %s\n", __func__, MM_VERSION);
+#endif
 		fprintf(stderr, "[M::%s] CMD:", __func__);
 		for (i = 0; i < argc; ++i)
 			fprintf(stderr, " %s", argv[i]);

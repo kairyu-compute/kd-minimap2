@@ -31,6 +31,19 @@ void ksw_extz2_sse2(void *km, int qlen, const uint8_t *query, int tlen, const ui
 void ksw_extz2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat, int8_t q, int8_t e, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
 #endif // ~KSW_CPU_DISPATCH
 {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#define __dp_code_block1 \
+	z = _mm_add_epi8(_mm_load_si128(&s[t]), qe2_); \
+	tmp = _mm_load_si128(&x[t]);                     /* tmp <- x[r-1][t..t+15] */ \
+	xt1 = vreinterpretq_m128i_s8(vextq_s8(vreinterpretq_s8_m128i(x1_), vreinterpretq_s8_m128i(tmp), 15)); \
+	x1_ = tmp; \
+	tmp = _mm_load_si128(&v[t]);                     /* tmp <- v[r-1][t..t+15] */ \
+	vt1 = vreinterpretq_m128i_s8(vextq_s8(vreinterpretq_s8_m128i(v1_), vreinterpretq_s8_m128i(tmp), 15)); \
+	v1_ = tmp; \
+	a = _mm_add_epi8(xt1, vt1);                      /* a <- x[r-1][t-1..t+14] + v[r-1][t-1..t+14] */ \
+	ut = _mm_load_si128(&u[t]);                      /* ut <- u[t..t+15] */ \
+	b = _mm_add_epi8(_mm_load_si128(&y[t]), ut);     /* b <- y[r-1][t..t+15] + u[r-1][t..t+15] */
+#else
 #define __dp_code_block1 \
 	z = _mm_add_epi8(_mm_load_si128(&s[t]), qe2_); \
 	xt1 = _mm_load_si128(&x[t]);                     /* xt1 <- x[r-1][t..t+15] */ \
@@ -44,6 +57,7 @@ void ksw_extz2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	a = _mm_add_epi8(xt1, vt1);                      /* a <- x[r-1][t-1..t+14] + v[r-1][t-1..t+14] */ \
 	ut = _mm_load_si128(&u[t]);                      /* ut <- u[t..t+15] */ \
 	b = _mm_add_epi8(_mm_load_si128(&y[t]), ut);     /* b <- y[r-1][t..t+15] + u[r-1][t..t+15] */
+#endif
 
 #define __dp_code_block2 \
 	z = _mm_max_epu8(z, b);                          /* z = max(z, b); this works because both are non-negative */ \
@@ -151,8 +165,13 @@ void ksw_extz2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 				((uint8_t*)s)[t] = mat[sf[t] * m + qrr[t]];
 		}
 		// core loop
+#if defined(__ARM_NEON) || defined(__aarch64__)
+		x1_ = vreinterpretq_m128i_s8(vdupq_n_s8(x1));
+		v1_ = vreinterpretq_m128i_s8(vdupq_n_s8(v1));
+#else
 		x1_ = _mm_cvtsi32_si128(x1);
 		v1_ = _mm_cvtsi32_si128(v1);
+#endif
 		st_ = st / 16, en_ = en / 16;
 		assert(en_ - st_ + 1 <= n_col_);
 		if (!with_cigar) { // score only

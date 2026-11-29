@@ -168,25 +168,57 @@ mm128_t *mg_lchain_dp(int max_dist_x, int max_dist_y, int bw, int max_skip, int 
 	// fill the score and backtrack arrays
 	for (i = 0, max_ii = -1; i < n; ++i) {
 		int64_t max_j = -1, end_j;
+		uint64_t ri = a[i].x;
+		int32_t qi = (int32_t)a[i].y;
 		int32_t max_f = a[i].y>>32&0xff, n_skip = 0;
-		while (st < i && (a[i].x>>32 != a[st].x>>32 || a[i].x > a[st].x + max_dist_x)) ++st;
+		while (st < i && (ri>>32 != a[st].x>>32 || ri > a[st].x + max_dist_x)) ++st;
 		if (i - st > max_iter) st = i - max_iter;
-		for (j = i - 1; j >= st; --j) {
-			int32_t sc;
-			sc = comput_sc(&a[i], &a[j], max_dist_x, max_dist_y, bw, chn_pen_gap, chn_pen_skip, is_cdna, n_seg);
-			if (sc == INT32_MIN) continue;
-			sc += f[j];
-			if (sc > max_f) {
-				max_f = sc, max_j = j;
-				if (n_skip > 0) --n_skip;
-			} else if (t[j] == (int32_t)i) {
-				if (++n_skip > max_skip)
-					break;
+		if (!is_cdna && n_seg == 1) {
+			int32_t max_dq = max_dist_x < max_dist_y? max_dist_x : max_dist_y;
+			for (j = i - 1; j >= st; --j) {
+				int32_t dq = qi - (int32_t)a[j].y;
+				int32_t dr, dd, dg, q_span, sc;
+				if (dq <= 0 || dq > max_dq) continue;
+				dr = (int32_t)(ri - a[j].x);
+				if (dr == 0) continue;
+				dd = dr > dq? dr - dq : dq - dr;
+				if (dd > bw) continue;
+				dg = dr < dq? dr : dq;
+				q_span = a[j].y>>32&0xff;
+				sc = q_span < dg? q_span : dg;
+				if (dd || dg > q_span) {
+					float lin_pen = chn_pen_gap * (float)dd + chn_pen_skip * (float)dg;
+					float log_pen = dd >= 1? mg_log2(dd + 1) : 0.0f;
+					sc -= (int)(lin_pen + .5f * log_pen);
+				}
+				sc += f[j];
+				if (sc > max_f) {
+					max_f = sc, max_j = j;
+					if (n_skip > 0) --n_skip;
+				} else if (t[j] == (int32_t)i) {
+					if (++n_skip > max_skip)
+						break;
+				}
+				if (p[j] >= 0) t[p[j]] = i;
 			}
-			if (p[j] >= 0) t[p[j]] = i;
+		} else {
+			for (j = i - 1; j >= st; --j) {
+				int32_t sc;
+				sc = comput_sc(&a[i], &a[j], max_dist_x, max_dist_y, bw, chn_pen_gap, chn_pen_skip, is_cdna, n_seg);
+				if (sc == INT32_MIN) continue;
+				sc += f[j];
+				if (sc > max_f) {
+					max_f = sc, max_j = j;
+					if (n_skip > 0) --n_skip;
+				} else if (t[j] == (int32_t)i) {
+					if (++n_skip > max_skip)
+						break;
+				}
+				if (p[j] >= 0) t[p[j]] = i;
+			}
 		}
 		end_j = j;
-		if (max_ii < 0 || a[i].x - a[max_ii].x > (int64_t)max_dist_x) {
+		if (max_ii < 0 || ri - a[max_ii].x > (int64_t)max_dist_x) {
 			int32_t max = INT32_MIN;
 			max_ii = -1;
 			for (j = i - 1; j >= st; --j)
@@ -200,7 +232,7 @@ mm128_t *mg_lchain_dp(int max_dist_x, int max_dist_y, int bw, int max_skip, int 
 		}
 		f[i] = max_f, p[i] = max_j;
 		v[i] = max_j >= 0 && v[max_j] > max_f? v[max_j] : max_f; // v[] keeps the peak score up to i; f[] is the score ending at i, not always the peak
-		if (max_ii < 0 || (a[i].x - a[max_ii].x <= (int64_t)max_dist_x && f[max_ii] < f[i]))
+		if (max_ii < 0 || (ri - a[max_ii].x <= (int64_t)max_dist_x && f[max_ii] < f[i]))
 			max_ii = i;
 		if (mmax_f < max_f) mmax_f = max_f;
 		//fprintf(stderr, "X1\t%ld\t%ld:%d\t%ld\t%ld:%d\t%ld\t%ld\n", (long)i, (long)(a[i].x>>32), (int32_t)a[i].x, (long)max_j, max_j<0?-1L:(long)(a[max_j].x>>32), max_j<0?-1:(int32_t)a[max_j].x, (long)max_f, (long)v[i]);

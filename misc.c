@@ -4,6 +4,7 @@
 int mm_verbose = 1;
 int mm_dbg_flag = 0;
 double mm_realtime0;
+const char *mm_pg_name = "minimap2";
 
 #if defined(WIN32) || defined(_WIN32)
 #include <windows.h>

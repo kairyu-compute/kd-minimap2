@@ -109,6 +109,59 @@ const uint64_t *mm_idx_get(const mm_idx_t *mi, uint64_t minier, int *n)
 	}
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define MM_PREFETCH_R(addr) __builtin_prefetch((addr), 0, 1)
+#else
+#define MM_PREFETCH_R(addr) ((void)0)
+#endif
+
+int32_t mm_idx_collect_seeds(const mm_idx_t *mi, const mm128_v *mv, mm_seed_t *m)
+{
+	const size_t n = mv->n;
+	const int b_bits = mi->b;
+	const uint64_t b_mask = (1ULL << b_bits) - 1;
+	size_t i;
+	int32_t k = 0;
+
+	for (i = 0; i < n; ++i) {
+		const uint64_t *cr;
+		mm_seed_t *q;
+		const mm128_t *p = &mv->a[i];
+		uint64_t minier = p->x >> 8;
+		int t;
+
+		/* Two-stage prefetch: bucket metadata 8 ahead, hash slot 4 ahead. */
+		if (i + 8 < n) {
+			uint64_t m8 = mv->a[i + 8].x >> 8;
+			MM_PREFETCH_R(&mi->B[m8 & b_mask]);
+		}
+		if (i + 4 < n) {
+			uint64_t m4 = mv->a[i + 4].x >> 8;
+			const mm_idx_bucket_t *b4 = &mi->B[m4 & b_mask];
+			const idxhash_t *h4 = (const idxhash_t*)b4->h;
+			if (h4 && h4->n_buckets > 0) {
+				khint_t slot = (khint_t)(m4 >> b_bits) & (h4->n_buckets - 1);
+				MM_PREFETCH_R(&h4->flags[slot >> 4]);
+				MM_PREFETCH_R(&h4->keys[slot]);
+				MM_PREFETCH_R(&h4->vals[slot]);
+			}
+		}
+
+		cr = mm_idx_get(mi, minier, &t);
+		if (t == 0) continue;
+		q = &m[k++];
+		q->q_pos = (uint32_t)p->y;
+		q->q_span = p->x & 0xff;
+		q->cr = cr;
+		q->n = t;
+		q->seg_id = p->y >> 32;
+		q->is_tandem = q->flt = 0;
+		if (i > 0 && minier == (mv->a[i - 1].x >> 8)) q->is_tandem = 1;
+		if (i + 1 < n && minier == (mv->a[i + 1].x >> 8)) q->is_tandem = 1;
+	}
+	return k;
+}
+
 void mm_idx_stat(const mm_idx_t *mi)
 {
 	int64_t n = 0, n1 = 0;
@@ -292,6 +345,7 @@ static void mm_idx_post(mm_idx_t *mi, int n_threads)
 
 typedef struct {
 	int mini_batch_size;
+	int n_threads;
 	uint64_t batch_size, sum_len;
 	mm_bseq_file_t *fp;
 	mm_idx_t *mi;
@@ -301,6 +355,8 @@ typedef struct {
     int n_seq;
 	mm_bseq1_t *seq;
 	mm128_v a;
+	mm128_v *per_a;
+	const mm_idx_t *mi;
 } step_t;
 
 static void mm_idx_add(mm_idx_t *mi, int n, const mm128_t *a)
@@ -309,6 +365,54 @@ static void mm_idx_add(mm_idx_t *mi, int n, const mm128_t *a)
 	for (i = 0; i < n; ++i) {
 		mm128_v *p = &mi->B[a[i].x>>8&mask].a;
 		kv_push(mm128_t, 0, *p, a[i]);
+	}
+}
+
+static void worker_sketch_contig(void *data, long i, int tid)
+{
+	step_t *s = (step_t*)data;
+	mm_bseq1_t *t = &s->seq[i];
+	(void)tid;
+	if (t->l_seq > 0)
+		mm_sketch(0, t->seq, t->l_seq, s->mi->w, s->mi->k, t->rid, s->mi->flag&MM_I_HPC, &s->per_a[i]);
+	else if (mm_verbose >= 2)
+		fprintf(stderr, "[WARNING] the length database sequence '%s' is 0\n", t->name);
+	free(t->seq); free(t->name);
+	t->seq = 0; t->name = 0;
+}
+
+static inline void pack_seq4_fast(uint32_t *S, uint64_t offset, const char *seq, uint32_t len)
+{
+	uint32_t j = 0;
+	while (j < len && ((offset + j) & 7u) != 0) {
+		uint64_t o = offset + j;
+		mm_seq4_set(S, o, seq_nt4_table[(uint8_t)seq[j]]);
+		++j;
+	}
+	if (j + 8 <= len) {
+		uint32_t *dst = &S[(offset + j) >> 3];
+		const unsigned char *src = (const unsigned char*)(seq + j);
+		uint32_t n_words = (len - j) >> 3;
+		uint32_t w;
+		for (w = 0; w < n_words; ++w) {
+			uint32_t v =
+				((uint32_t)seq_nt4_table[src[0]]) |
+				((uint32_t)seq_nt4_table[src[1]] << 4) |
+				((uint32_t)seq_nt4_table[src[2]] << 8) |
+				((uint32_t)seq_nt4_table[src[3]] << 12) |
+				((uint32_t)seq_nt4_table[src[4]] << 16) |
+				((uint32_t)seq_nt4_table[src[5]] << 20) |
+				((uint32_t)seq_nt4_table[src[6]] << 24) |
+				((uint32_t)seq_nt4_table[src[7]] << 28);
+			dst[w] = v;
+			src += 8;
+		}
+		j += n_words << 3;
+	}
+	while (j < len) {
+		uint64_t o = offset + j;
+		mm_seq4_set(S, o, seq_nt4_table[(uint8_t)seq[j]]);
+		++j;
 	}
 }
 
@@ -344,7 +448,6 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			// populate p->mi->seq
 			for (i = 0; i < s->n_seq; ++i) {
 				mm_idx_seq_t *seq = &p->mi->seq[p->mi->n_seq];
-				uint32_t j;
 				if (!(p->mi->flag & MM_I_NO_NAME)) {
 					seq->name = (char*)kmalloc(p->mi->km, strlen(s->seq[i].name) + 1);
 					strcpy(seq->name, s->seq[i].name);
@@ -352,36 +455,48 @@ static void *worker_pipeline(void *shared, int step, void *in)
 				seq->len = s->seq[i].l_seq;
 				seq->offset = p->sum_len;
 				seq->is_alt = 0;
-				// copy the sequence
-				if (!(p->mi->flag & MM_I_NO_SEQ)) {
-					for (j = 0; j < seq->len; ++j) { // TODO: this is not the fastest way, but let's first see if speed matters here
-						uint64_t o = p->sum_len + j;
-						int c = seq_nt4_table[(uint8_t)s->seq[i].seq[j]];
-						mm_seq4_set(p->mi->S, o, c);
-					}
-				}
+				// copy the sequence (word-packed 8 bases per uint32_t)
+				if (!(p->mi->flag & MM_I_NO_SEQ))
+					pack_seq4_fast(p->mi->S, p->sum_len, s->seq[i].seq, seq->len);
 				// update p->sum_len and p->mi->n_seq
 				p->sum_len += seq->len;
 				s->seq[i].rid = p->mi->n_seq++;
 			}
+			s->mi = p->mi;
 			return s;
 		} else free(s);
     } else if (step == 1) { // step 1: compute sketch
         step_t *s = (step_t*)in;
-		for (i = 0; i < s->n_seq; ++i) {
-			mm_bseq1_t *t = &s->seq[i];
-			if (t->l_seq > 0)
-				mm_sketch(0, t->seq, t->l_seq, p->mi->w, p->mi->k, t->rid, p->mi->flag&MM_I_HPC, &s->a);
-			else if (mm_verbose >= 2)
-				fprintf(stderr, "[WARNING] the length database sequence '%s' is 0\n", t->name);
-			free(t->seq); free(t->name);
+		if (p->n_threads > 1 && s->n_seq > 1) {
+			int nt = p->n_threads < s->n_seq ? p->n_threads : s->n_seq;
+			s->per_a = (mm128_v*)calloc((size_t)s->n_seq, sizeof(mm128_v));
+			kt_for(nt, worker_sketch_contig, s, s->n_seq);
+		} else {
+			for (i = 0; i < s->n_seq; ++i) {
+				mm_bseq1_t *t = &s->seq[i];
+				if (t->l_seq > 0)
+					mm_sketch(0, t->seq, t->l_seq, p->mi->w, p->mi->k, t->rid, p->mi->flag&MM_I_HPC, &s->a);
+				else if (mm_verbose >= 2)
+					fprintf(stderr, "[WARNING] the length database sequence '%s' is 0\n", t->name);
+				free(t->seq); free(t->name);
+			}
 		}
 		free(s->seq); s->seq = 0;
 		return s;
-    } else if (step == 2) { // dispatch sketch to buckets
+    } else if (step == 2) { // dispatch sketch to buckets in deterministic contig order
         step_t *s = (step_t*)in;
-		mm_idx_add(p->mi, s->a.n, s->a.a);
-		kfree(0, s->a.a); free(s);
+		if (s->per_a) {
+			for (i = 0; i < s->n_seq; ++i) {
+				if (s->per_a[i].n > 0)
+					mm_idx_add(p->mi, (int)s->per_a[i].n, s->per_a[i].a);
+				kfree(0, s->per_a[i].a);
+			}
+			free(s->per_a);
+		} else {
+			mm_idx_add(p->mi, s->a.n, s->a.a);
+			kfree(0, s->a.a);
+		}
+		free(s);
 	}
     return 0;
 }
@@ -392,6 +507,7 @@ mm_idx_t *mm_idx_gen(mm_bseq_file_t *fp, int w, int k, int b, int flag, int mini
 	if (fp == 0 || mm_bseq_eof(fp)) return 0;
 	memset(&pl, 0, sizeof(pipeline_t));
 	pl.mini_batch_size = (uint64_t)mini_batch_size < batch_size? mini_batch_size : batch_size;
+	pl.n_threads = n_threads > 1 ? n_threads : 1;
 	pl.batch_size = batch_size;
 	pl.fp = fp;
 	pl.mi = mm_idx_init(w, k, b, flag);

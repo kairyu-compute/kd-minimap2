@@ -1,0 +1,89 @@
+name: WhippetMap CI
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    name: ${{ matrix.arch_label }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch_label: macos-arm64
+            stock_make_flags: "arm_neon=1 aarch64=1"
+          - os: ubuntu-24.04-arm
+            arch_label: linux-arm64
+            stock_make_flags: "arm_neon=1 aarch64=1"
+          - os: ubuntu-24.04
+            arch_label: linux-x86_64
+            stock_make_flags: ""
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install libdeflate pkg-config
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y build-essential zlib1g-dev libdeflate-dev pkg-config python3
+
+      - name: Build stock minimap2 v2.31 baseline
+        run: |
+          git worktree add --detach /tmp/stock-minimap2-v2.31 3c28777e7e2dcc90f825de1b9f17a89cca7d4452
+          make -C /tmp/stock-minimap2-v2.31 -j4 ${{ matrix.stock_make_flags }} minimap2
+          /tmp/stock-minimap2-v2.31/minimap2 --version
+
+      - name: Build whippetmap with auto-detected SIMD and libdeflate
+        run: |
+          make clean
+          make -j4 HAVE_LIBDEFLATE=1 whippetmap | tee build.log
+          if grep -E "march=native|mcpu=native" build.log; then
+            echo "ERROR: non-portable native CPU flag detected"
+            exit 1
+          fi
+          ./whippetmap --version
+
+      - name: Verify libdeflate linkage (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          otool -L ./whippetmap
+          otool -L ./whippetmap | grep -i libdeflate
+
+      - name: Verify libdeflate linkage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ldd ./whippetmap
+          ldd ./whippetmap | grep -i libdeflate
+
+      - name: Run differential parity and reader edge-case suite
+        run: |
+          python3 tests/ci_whippetmap_parity.py \
+            --stock /tmp/stock-minimap2-v2.31/minimap2 \
+            --whippetmap ./whippetmap
+
+      - name: Verify pure zlib fallback build (HAVE_LIBDEFLATE=0)
+        run: |
+          make clean
+          make -j4 HAVE_LIBDEFLATE=0 whippetmap
+          ./whippetmap --version
+          python3 tests/ci_whippetmap_parity.py \
+            --stock /tmp/stock-minimap2-v2.31/minimap2 \
+            --whippetmap ./whippetmap

@@ -1,3 +1,25 @@
+# WhippetMap 0.1.0rc1
+
+WhippetMap (`0.1.0rc1`) is an MIT-licensed optimized flavor of upstream [`lh3/minimap2` `v2.31`](https://github.com/lh3/minimap2) (`3c28777e7e2dcc90f825de1b9f17a89cca7d4452`) built for Apple Silicon and Linux ARM64/x86_64 workstations while preserving exact alignment parity (`0` PAF/SAM alignment diffs outside `@PG`) with stock `minimap2 v2.31`.
+
+## What WhippetMap adds on top of minimap2 v2.31
+
+- **Portable SIMD auto-detection (`Makefile`)**: Automatically selects `arm_neon=1 aarch64=1` on `arm64`/`aarch64` and runtime SSE4.1/SSE2 dispatch on `x86_64` with portable `-O3` (`cpu_target=portable`, zero `-march=native` or `-mcpu=native`). Adds `sse2neon/smmintrin.h` and NEON `vextq_s8` shifts so `ksw2_extd2`, `ksw2_extz2`, and `ksw2_exts2` use native ARM64 NEON instructions instead of SSE2 emulation.
+- **Advisory memory budgeting (`--memory-budget <SIZE>`)**: Accepts human sizes (`256M`, `4G`, `8G`, `16G`, `32G`) and automatically tunes `-I`, `-K`, and `--cap-kalloc` to fit unified-memory laptops while honoring explicit user `-I`, `-K`, or `--cap-kalloc` overrides and logging the chosen plan to `stderr`.
+- **Bounded-RAM `libdeflate` BGZF and gzip FASTA/FASTQ streaming (`whippet_io.c`, `bseq.c`)**: Decompresses multi-member BGZF blocks in parallel with `libdeflate` in fixed-size batches, uses `libdeflate` for L2-resident single-member gzip inputs, and falls back to `256 KiB` streaming `zlib` inflate for arbitrarily large or multi-member streams so peak RAM stays bounded. Set `WHIPPETMAP_FORCE_ZLIB=1` at runtime (or build with `HAVE_LIBDEFLATE=0`) to route all sequence I/O through `zlib` `gzread`.
+- **Parity-preserving indexing and mapping optimizations**: Parallel per-contig minimizer sketching and 8-base word-packed sequence storage in `index.c`, two-stage software prefetching for minimizer hash lookups (`mm_idx_collect_seeds`), hoisted loop invariants in `lchain.c`, SIMD `memchr` line scanning in `kseq.h`, and `1 MiB` buffered `stdout`.
+
+```sh
+make whippetmap                                 # auto-detects ARM64 NEON / x86_64 and libdeflate
+./whippetmap --version                          # whippetmap 0.1.0rc1 (minimap2 2.31-r1302)
+./whippetmap --memory-budget 8G -ax map-ont -t 8 ref.fa reads.fastq.gz > aln.sam
+WHIPPETMAP_FORCE_ZLIB=1 ./whippetmap -x sr -t 8 ref.fa reads.fastq.gz > aln.paf
+```
+
+See `LICENSE.txt` and `THIRD_PARTY_NOTICES.md` for upstream attribution and permissive license notices. The original upstream `minimap2` documentation follows below.
+
+---
+
 [![GitHub Downloads](https://img.shields.io/github/downloads/lh3/minimap2/total.svg?style=social&logo=github&label=Download)](https://github.com/lh3/minimap2/releases)
 [![BioConda Install](https://img.shields.io/conda/dn/bioconda/minimap2.svg?style=flag&label=BioConda%20install)](https://anaconda.org/bioconda/minimap2)
 [![PyPI](https://img.shields.io/pypi/v/mappy.svg?style=flat)](https://pypi.python.org/pypi/mappy)
